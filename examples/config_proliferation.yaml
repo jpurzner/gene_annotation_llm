@@ -1,0 +1,75 @@
+study:
+  name: "proliferation"
+  out_dir: "output/proliferation"
+  species: "mouse"
+
+input:
+  gene_list: "examples/example_gene_list.csv"
+  symbol_column: "gene_symbol"
+  ortholog_column: "human_ortholog"
+  metadata_columns: ["max_cat", "t50", "H3K27me3_bin"]
+
+datasets:
+  uniprot: true
+  mgi_phenotypes: true
+  pubmed: true
+
+pubmed:
+  max_papers_per_gene: 20
+  email: "your_email@example.com"
+  tiers:
+    - name: "Tier1_cellcycle_GNP_MB"
+      terms: ["cell cycle", mitosis, mitotic, proliferation,
+              "S phase", "M phase", cyclin, CDK,
+              "cell division", "DNA replication", checkpoint,
+              "granule neuron precursor", GNP, medulloblastoma]
+    - name: "Tier2_brain_progenitor"
+      terms: [brain, "neural progenitor", neuroepithelium, "neural stem cell",
+              "radial glia", neurogenesis, cerebellum, cortex,
+              "rhombic lip", "ventricular zone"]
+    - name: "Tier3_brain_cancer"
+      terms: ["brain tumor", glioma, glioblastoma, neuroblastoma, medulloblastoma]
+    - name: "Tier4_cancer"
+      terms: [cancer, tumor, oncogene, "tumor suppressor"]
+    - name: "Tier5_development"
+      terms: [development, embryo, progenitor, "stem cell", lineage, differentiation]
+    - name: "Tier6_general"
+      terms: []
+
+agent:
+  batch_size: 22
+  prompt_template: "prompts/agent_prompt_template.md"
+  context: |
+    These are proliferation-associated genes from cerebellar granule neuron
+    precursors (Cell-cycle group, Early/Mid t50).
+  focus: |
+    Look for evidence of:
+    - Cell cycle / mitosis / DNA replication roles
+    - Roles in GNP / progenitor proliferation
+    - SHH pathway interactions (relevant to GNP proliferation control)
+    - Medulloblastoma relevance
+
+agent_provider:
+  type: "claude"
+  model: "claude-sonnet-4-7-20251015"
+  parallel: 8
+  api_key_env: "ANTHROPIC_API_KEY"
+
+clustering:
+  k: 10
+  umap_n_neighbors: 15
+  umap_min_dist: 0.15
+
+figure:
+  style: "mark_hull"
+  width_in: 42
+  height_in: 22
+  n_examples_per_cluster: 3
+  highlight_genes: []
+  font_sizes:
+    hull_label: 28
+    hull_description: 22
+    gene_text: 8
+    legend_text: 26
+    legend_title: 28
+  label_width_mm: 140

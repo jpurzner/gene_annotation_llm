@@ -1,0 +1,119 @@
+# =============================================================================
+# gene_annotation_llm CONFIG TEMPLATE
+# Copy this file, customize for your study, then run:
+#   Rscript R/run_pipeline.R --config path/to/your_config.yaml --step all
+# =============================================================================
+
+study:
+  name: "my_study"                # used as suffix for all output files
+  out_dir: "output/"              # all outputs land here
+  species: "mouse"                # "mouse" or "human"
+
+# -----------------------------------------------------------------------------
+# INPUT GENE LIST
+# CSV/TSV with at minimum a column with gene symbols. Optionally include a
+# human ortholog column for richer PubMed searches.
+# -----------------------------------------------------------------------------
+input:
+  gene_list: "examples/example_gene_list.csv"
+  symbol_column: "gene_symbol"          # primary gene symbol column
+  ortholog_column: "human_ortholog"     # optional — used in PubMed search
+  metadata_columns:                     # optional — passed through to outputs
+    - "max_cat"
+    - "t50"
+    - "H3K27me3_bin"
+
+# -----------------------------------------------------------------------------
+# WHICH ANNOTATION DATASETS TO USE
+# -----------------------------------------------------------------------------
+datasets:
+  uniprot: true            # function descriptions (Swiss-Prot CC FUNCTION)
+  mgi_phenotypes: true     # mouse-only knockout phenotypes (auto-skip for human)
+  pubmed: true             # tiered abstract retrieval
+  msigdb: false            # MSigDB gene sets (optional — for clustering features)
+  go_terms: false          # direct GO BP/MF/CC (optional)
+
+# -----------------------------------------------------------------------------
+# PUBMED — TIERED SEARCH STRATEGY
+# Each gene is queried per tier until MAX_PAPERS reached. Tier 1 is highest
+# priority. Customize the keyword lists to your biology.
+# -----------------------------------------------------------------------------
+pubmed:
+  max_papers_per_gene: 20
+  email: "your_email@example.com"       # NCBI requires an email contact
+  tiers:
+    - name: "Tier1_priority"
+      terms:
+        - "your most specific topic"
+        - "narrow term 2"
+        - "narrow term 3"
+    - name: "Tier2_broad_field"
+      terms:
+        - "broader field"
+        - "tissue/system"
+    - name: "Tier3_disease"
+      terms:
+        - "associated disease 1"
+        - "associated disease 2"
+    - name: "Tier4_general"
+      terms: []   # empty terms = no filter (use gene name only)
+
+# -----------------------------------------------------------------------------
+# SUB-AGENT EXTRACTION
+# Each gene's UniProt + MGI + tiered abstracts are bundled into a batch file
+# that an LLM agent reads to produce structured annotations.
+# -----------------------------------------------------------------------------
+agent:
+  batch_size: 22                                 # genes per batch
+  prompt_template: "prompts/agent_prompt_template.md"
+  context: |
+    Brief description of what these genes represent in your study.
+    e.g. "These are 786 cerebellar granule neuron differentiation genes
+    identified by integrated transcriptomic + epigenomic analysis."
+  focus: |
+    What to look for in the abstracts. e.g.
+    - Neural differentiation roles
+    - Polycomb / H3K27me3 regulation
+    - Cerebellar specificity
+    - Medulloblastoma relevance
+
+# Provider for the LLM calls — used by the Python orchestrator
+agent_provider:
+  type: "claude"                                  # "claude", "openai", or "manual"
+  model: "claude-sonnet-4-7-20251015"            # default model
+  parallel: 8                                     # max concurrent agents
+  api_key_env: "ANTHROPIC_API_KEY"               # env var holding the key
+
+# -----------------------------------------------------------------------------
+# CLUSTERING + UMAP
+# -----------------------------------------------------------------------------
+clustering:
+  k: 10                                           # number of k-means clusters
+  umap_n_neighbors: 15
+  umap_min_dist: 0.15
+  # Which agent-extracted fields to use as clustering features
+  features:
+    - protein_class
+    - subcellular
+    - tissues
+    - cell_types
+    - pathways
+
+# -----------------------------------------------------------------------------
+# OUTPUT FIGURES
+# -----------------------------------------------------------------------------
+figure:
+  style: "mark_hull"                              # "mark_hull" or "radial"
+  width_in: 42
+  height_in: 22
+  k_show_label: true                              # show "Cl1 (n=N)" tag
+  show_example_genes: true
+  n_examples_per_cluster: 3
+  highlight_genes: []                             # gene symbols to always label
+  font_sizes:
+    hull_label: 28
+    hull_description: 22
+    gene_text: 8
+    legend_text: 26
+    legend_title: 28
+  label_width_mm: 140                             # term box width

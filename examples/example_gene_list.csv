@@ -1,0 +1,11 @@
+gene_symbol,human_ortholog,max_cat,t50,H3K27me3_bin
+Atoh1,ATOH1,E15,Early,0
+Barhl1,BARHL1,E15,Early,0
+Cbx7,CBX7,P14_P56,Late,1
+Ezh2,EZH2,E15,Early,0
+Gabra6,GABRA6,P14_P56,Late,1
+Mycn,MYCN,E15,Mid,0
+Pax6,PAX6,E15,Early,0
+Wnt1,WNT1,E15,Early,1
+Phyhip,PHYHIP,P14_P56,Mid,1
+St8sia5,ST8SIA5,P14_P56,Mid,1
