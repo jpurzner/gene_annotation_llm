@@ -17,8 +17,10 @@ study:
 input:
   gene_list: "examples/example_gene_list.csv"
   symbol_column: "gene_symbol"          # primary gene symbol column
-  ortholog_column: "human_ortholog"     # optional — used in PubMed search
-  metadata_columns:                     # optional — passed through to outputs
+  ortholog_column: "human_ortholog"     # optional; gaps are filled from MGI for mouse
+  # Optional. Copied to the output tables only, never shown to the LLM: an
+  # annotation that has seen a gene's H3K27me3 status cannot be tested against it.
+  metadata_columns:
     - "max_cat"
     - "t50"
     - "H3K27me3_bin"
@@ -27,11 +29,9 @@ input:
 # WHICH ANNOTATION DATASETS TO USE
 # -----------------------------------------------------------------------------
 datasets:
-  uniprot: true            # function descriptions (Swiss-Prot CC FUNCTION)
+  uniprot: true            # function, location, family, keywords (Swiss-Prot)
   mgi_phenotypes: true     # mouse-only knockout phenotypes (auto-skip for human)
   pubmed: true             # tiered abstract retrieval
-  msigdb: false            # MSigDB gene sets (optional — for clustering features)
-  go_terms: false          # direct GO BP/MF/CC (optional)
 
 # -----------------------------------------------------------------------------
 # PUBMED — TIERED SEARCH STRATEGY
@@ -40,7 +40,7 @@ datasets:
 # -----------------------------------------------------------------------------
 pubmed:
   max_papers_per_gene: 20
-  email: "your_email@example.com"       # NCBI requires an email contact
+  min_papers_before_synonyms: 3        # below this, also search older gene names
   tiers:
     - name: "Tier1_priority"
       terms:
@@ -65,7 +65,11 @@ pubmed:
 # -----------------------------------------------------------------------------
 agent:
   batch_size: 22                                 # genes per batch
+  max_papers_in_prompt: 10                       # abstracts shown per gene
+  max_chars_per_abstract: 3000                   # longer ones are cut in the middle
   prompt_template: "prompts/agent_prompt_template.md"
+  # Describe the study, not expected findings: name a pathway here and the LLM
+  # will tend to report it.
   context: |
     Brief description of what these genes represent in your study.
     e.g. "These are 786 cerebellar granule neuron differentiation genes
@@ -73,14 +77,14 @@ agent:
   focus: |
     What to look for in the abstracts. e.g.
     - Neural differentiation roles
-    - Polycomb / H3K27me3 regulation
     - Cerebellar specificity
     - Medulloblastoma relevance
 
 # Provider for the LLM calls — used by the Python orchestrator
 agent_provider:
-  type: "claude"                                  # "claude", "openai", or "manual"
-  model: "claude-sonnet-4-7-20251015"            # default model
+  type: "claude"                                  # or "manual"
+  model: "claude-sonnet-5-5"
+  effort: "medium"                                # low | medium | high
   parallel: 8                                     # max concurrent agents
   api_key_env: "ANTHROPIC_API_KEY"               # env var holding the key
 
@@ -88,26 +92,18 @@ agent_provider:
 # CLUSTERING + UMAP
 # -----------------------------------------------------------------------------
 clustering:
-  k: 10                                           # number of k-means clusters
+  k: 10                      # number of k-means clusters (reduced for short lists)
   umap_n_neighbors: 15
   umap_min_dist: 0.15
-  # Which agent-extracted fields to use as clustering features
-  features:
-    - protein_class
-    - subcellular
-    - tissues
-    - cell_types
-    - pathways
+  min_features: 3            # genes with fewer known features are listed, not clustered
+  use_uniprot_keywords: true # add UniProt keywords to the clustering features
 
 # -----------------------------------------------------------------------------
 # OUTPUT FIGURES
 # -----------------------------------------------------------------------------
 figure:
-  style: "mark_hull"                              # "mark_hull" or "radial"
   width_in: 42
   height_in: 22
-  k_show_label: true                              # show "Cl1 (n=N)" tag
-  show_example_genes: true
   n_examples_per_cluster: 3
   highlight_genes: []                             # gene symbols to always label
   font_sizes:

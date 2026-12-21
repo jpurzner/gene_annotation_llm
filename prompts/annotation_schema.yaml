@@ -1,0 +1,122 @@
+# Single source of truth for the columns the LLM fills in.
+#
+# Read by R/03_prepare_batches.R (to write the prompt), python/run_agents.py
+# (to constrain and check the reply) and R/04_merge_and_excel.R (to parse it).
+# Add, remove or reorder fields here and all three follow.
+#
+#   type: text   free text
+#         list   several items, joined with "; " in the results table
+#         enum   exactly one of `values`
+
+fields:
+  - name: protein_class
+    type: enum
+    description: >-
+      The single best-fitting class. Use `other` only when the function IS known
+      and no class fits. Use `uncharacterized` when the function is not known.
+    values:
+      - ion channel
+      - channel regulator
+      - transporter
+      - GPCR
+      - receptor
+      - secreted factor
+      - kinase
+      - phosphatase
+      - GTPase/regulator
+      - scaffold/adaptor
+      - calcium-binding protein
+      - transcription factor
+      - chromatin regulator
+      - RNA-binding/processing
+      - ribosome/translation
+      - DNA replication/repair
+      - cell cycle regulator
+      - apoptosis regulator
+      - enzyme
+      - protease
+      - ubiquitin ligase
+      - chaperone
+      - membrane trafficking
+      - motor protein
+      - structural protein
+      - centrosome/cilium
+      - adhesion molecule
+      - ECM protein
+      - immune/antigen recognition
+      - non-coding RNA
+      - pseudogene
+      - other
+      - uncharacterized
+  - name: molecular_action
+    type: text
+    description: "Brief verb phrase: what the gene product DOES"
+  - name: key_substrates
+    type: list
+    description: Substrates, ligands or binding partners
+  - name: subcellular
+    type: list
+    description: >-
+      Where in the cell. Prefer these terms: plasma membrane, synapse, nucleus,
+      cytoplasm, mitochondria, ER, Golgi, endosome/lysosome, cytoskeleton,
+      centrosome, axon, dendrite, growth cone, extracellular
+  - name: tissues
+    type: list
+    description: Tissues where expressed or studied
+  - name: cell_types
+    type: list
+    description: Specific cell types
+  - name: pathways
+    type: list
+    description: >-
+      Named signaling pathways (e.g. Wnt, Hedgehog, Notch, TGF-beta/BMP,
+      MAPK/ERK, PI3K/AKT/mTOR, cAMP/PKA, Calcium, NF-kB, JAK/STAT, Hippo/YAP)
+  - name: ko_phenotype
+    type: text
+    description: What happens when the gene is lost (specific, not generic)
+  - name: ko_severity
+    type: enum
+    description: Viability of the full knockout, only if the text reports it
+    values: [embryonic lethal, perinatal lethal, postnatal lethal, subviable, viable, unknown]
+  - name: neural_phenotype
+    type: text
+    description: Specific neural phenotype, if any
+  - name: cerebellar_evidence
+    type: enum
+    description: Does the text report direct evidence in the cerebellum or its cells?
+    values: ["yes", "no"]
+  - name: cancer_types
+    type: list
+    description: Cancers where the gene was studied functionally
+  - name: cancer_role
+    type: enum
+    description: >-
+      `biomarker only` for expression or survival associations with no
+      follow-up experiment
+    values: [oncogene, tumor suppressor, context-dependent, biomarker only, none, unknown]
+  - name: neuro_disease
+    type: list
+    description: Associated neurological diseases
+  - name: differentiation_role
+    type: enum
+    description: Role in cell differentiation
+    values: [promotes, inhibits, required for, marker of, associated, none known]
+  - name: one_line_summary
+    type: text
+    description: One specific, functional sentence, as for a biology review paper
+  - name: evidence_basis
+    type: enum
+    description: >-
+      Strongest support in the supplied text. `direct`: experiments or curated
+      function for this gene or its ortholog. `inferred`: only protein family,
+      domains or expression. `none`: nothing usable.
+    values: [direct, inferred, none]
+  - name: evidence_pmids
+    type: list
+    description: >-
+      PMIDs, from those shown for this gene, that support the annotation.
+      Empty if none do.
+
+# Classes that say nothing about what a gene does. They are never used as a
+# clustering feature, so genes cannot group together for lacking information.
+uninformative_classes: [other, uncharacterized, pseudogene, non-coding RNA]

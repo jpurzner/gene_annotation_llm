@@ -18,23 +18,24 @@ answer those questions across hundreds of genes in parallel.
 
 2. **A YAML config** — which datasets to pull, your **tiered PubMed search
    strategy** (most specific terms first), how many clusters to make, and
-   the **biological context + focus** to give the agents.
+   the **biological context + focus** to give the LLM.
 
-3. **An Anthropic API key** (or do the agent step manually with any LLM).
+3. **Access to the Claude API** (or do the LLM step by hand with any model).
 
 ## What you get
 
 ```
 output/<study_name>/
 ├── annotations_<study>.xlsx              ← main deliverable
-│   ├── Gene Annotations  (one row per gene, 23 columns of structured
-│   │                     biology + PubMed URL list + tier1 paper titles)
+│   ├── Gene Annotations   (one row per gene, with the papers behind it)
 │   ├── Cluster Summaries
+│   ├── Not Clustered      (genes left out of the UMAP, and why)
 │   └── Run Info
 ├── umap_<study>.pdf                      ← publication figure
-├── combined_annotations_<study>.csv      ← raw merged data
-├── batches_<study>/                      ← intermediate batch files
-└── uniprot_*.tsv, *_phenotypes.csv, ...  ← cached source data
+├── combined_annotations_<study>.csv      ← everything, for further analysis
+├── gene_info_<study>.csv                 ← current symbols, UniProt, phenotypes
+├── batches_<study>/                      ← LLM prompts and replies
+└── uniprot_*.tsv, MGI_*.rpt, ...         ← cached source data
 ```
 
 ## Quick start
@@ -43,7 +44,7 @@ output/<study_name>/
 # 1. Install
 git clone https://github.com/jpurzner/gene_annotation_llm.git
 cd gene_annotation_llm
-Rscript -e 'install.packages(c("yaml","optparse","tidyverse","rentrez","xml2","openxlsx","uwot","irlba","cluster","ggrepel","ggforce","scales"))'
+Rscript -e 'install.packages(c("yaml","optparse","tidyverse","rentrez","xml2","openxlsx","uwot","cluster","ggrepel","ggforce","concaveman","scales"))'
 pip install anthropic pyyaml
 
 # 2. Configure
@@ -51,22 +52,22 @@ cp config_example.yaml my_config.yaml
 # edit my_config.yaml — point at your gene list, tweak the tier terms,
 # write your context + focus paragraphs
 
-# 3. Run
-export ANTHROPIC_API_KEY=sk-...
+# 3. Run, from the repository root
+export ANTHROPIC_API_KEY=sk-...      # or sign in with `ant auth login`
 Rscript R/run_pipeline.R --config my_config.yaml --step fetch
 Rscript R/run_pipeline.R --config my_config.yaml --step pubmed   # ~5 min per 100 genes
 Rscript R/run_pipeline.R --config my_config.yaml --step batches
-python python/run_agents.py --config my_config.yaml              # ~2-5 min per batch, parallel
+python python/run_agents.py --config my_config.yaml
 Rscript R/run_pipeline.R --config my_config.yaml --step merge
 Rscript R/run_pipeline.R --config my_config.yaml --step figure
 ```
 
-Or one shot with manual pause:
-```bash
-Rscript R/run_pipeline.R --config my_config.yaml --step all
-# ... when prompted, run the agent step ...
-Rscript R/run_pipeline.R --config my_config.yaml --step merge
-```
+`--step all` runs up to the LLM step and stops; run it again afterwards to
+finish. Every step exits with an error if it fails, and re-running the PubMed or
+LLM step only does what is unfinished.
+
+**Cost.** Each gene sends up to 10 full abstracts, so 100 genes is roughly
+450,000 input tokens. Try 20-50 genes first; the runner prints the tokens used.
 
 ## Configuration reference
 
@@ -89,69 +90,100 @@ pubmed:
     - name: "Tier6_general"
       terms: []   # empty = no filter
 ```
-For each gene, the pipeline queries PubMed with `(gene OR ortholog) AND (tier terms)`,
-collects unique PMIDs tier by tier until it has `max_papers_per_gene` papers,
-then fetches abstracts. The tier each paper came from is preserved so the
-final Excel can prefer Tier 1 paper titles for the "what's this gene
-relevant to" column.
+For each gene, the pipeline queries PubMed with `(gene OR ortholog) AND (tier terms)`
+and collects papers tier by tier until it has `max_papers_per_gene`. The LLM is
+shown the first `agent.max_papers_in_prompt` of them, most specific tier first.
 
-### Agent context + focus
-The agent prompt gets your study-specific context spliced in:
+`gene` covers both the symbol in your list and the current official symbol.
+Older synonyms are searched only if those find almost nothing. A free NCBI key
+in `ENTREZ_KEY` makes this step about three times faster.
+
+### LLM context + focus
 ```yaml
 agent:
   context: |
     Brief description of your gene set.
   focus: |
-    What the agent should pay attention to in the abstracts.
+    What the LLM should pay attention to in the abstracts.
 ```
+Describe the study, not the result you expect. Columns in `metadata_columns` go
+to the output tables but are never shown to the LLM. If it could see which genes
+carry H3K27me3, it would write that into the annotations, and testing the
+annotations against H3K27me3 would be circular.
 
 ### Clustering
 ```yaml
 clustering:
-  k: 10              # try the elbow plot helper if unsure
+  k: 10
+  min_features: 3    # genes with fewer known features are not clustered
 ```
+
+## Genes of unknown function
+
+Genes with little information look alike because their annotations are equally
+empty, and left alone they form a cluster of their own. Four things prevent it:
+
+1. **Current names.** Symbols in your list are matched to MGI (mouse) or UniProt
+   (human), so `Fam63b` is looked up as `Mindy2`. The `symbol_status` column
+   shows what was renamed.
+2. **More evidence.** UniProt family, location and keywords are used along with
+   the function text, and the human ortholog fills gaps in the mouse entry.
+3. **"Known, but unusual" is kept apart from "unknown".** `other` means the
+   function is known and no class fits; `uncharacterized` means it is not known.
+   Neither counts as a feature that two genes can share.
+4. **Too little information means not clustered.** Pseudogenes, uncharacterized
+   genes and genes with too few features are listed in the `Not Clustered` sheet
+   with the reason, and counted under the figure.
 
 ## How the pipeline works
 
 ```
-  gene list ──►  UniProt    │
-                MGI         │   each gene's
-                phenotypes  │ ──► text bundle ──► LLM agent ──► structured TSV
-                tiered      │   (one per batch                  (17 fields)
-                PubMed      │    of ~22 genes)
-                            │
-                            ▼
-                       merge + cluster (k-means on agent feature matrix)
-                            │
-                            ▼
-                       Excel + UMAP
+  gene list ──► current   ──► UniProt      │
+                symbols       MGI          │     each gene's
+                              phenotypes   │ ──► text bundle ──► LLM ──► checked
+                              tiered       │     (~22 genes               table
+                              PubMed       │      per batch)
+                                           │
+                                           ▼
+                  merge ──► set aside genes with too little information
+                                           │
+                                           ▼
+                           cluster the rest ──► Excel + UMAP
 ```
 
-## Manual agent step (if you don't want to use the Claude API)
+The LLM must cite the PMIDs behind each annotation, and any PMID it was not
+shown is removed. `n_papers_found`, `n_papers_shown` and `n_papers_cited` say how
+many papers matched the gene, how many the LLM read, and how many it relied on.
 
-After `step batches`, you'll have files like:
-```
-output/<study>/batches_<study>/
-├── batch_01.txt           ← gene text bundles
-├── batch_02.txt
-├── ...
-└── agent_prompt.md        ← the prompt the LLM should use
-```
+See `docs/pipeline.md` for the details of each step.
 
-For each batch:
-1. Paste `agent_prompt.md` then `batch_NN.txt` into your preferred LLM
-2. Save the TSV reply as `batch_NN_results.tsv` in the same directory
+## Manual LLM step (without the Claude API)
 
-Then run `step merge` to assemble everything.
+After `--step batches`, for each `batch_NN.txt` in
+`output/<study>/batches_<study>/`:
+
+1. Give your LLM `agent_prompt_manual.md`, then the batch file.
+2. Save the reply as `batch_NN_results.tsv` in the same directory.
+
+Then run `--step merge`. It stops if a gene is missing or a row has the wrong
+number of cells, because such a row can hold values under the wrong headings.
+`--allow-missing` continues without those genes.
 
 ## Requirements
 
 - R ≥ 4.2 with: `yaml`, `optparse`, `tidyverse`, `rentrez`, `xml2`, `openxlsx`,
-  `uwot`, `irlba`, `cluster`, `ggrepel`, `ggforce`, `scales`
-- Python ≥ 3.9 with: `anthropic`, `pyyaml` (only needed if using the
-  automated agent runner)
-- An Anthropic API key (or any LLM if running the agent step manually)
+  `uwot`, `cluster`, `ggrepel`, `ggforce`, `concaveman`, `scales`
+- Python ≥ 3.10 with: `anthropic`, `pyyaml` (only needed for the automated LLM
+  runner)
+- Claude API access (or any LLM if running that step by hand)
 - Internet access for the UniProt, MGI, and PubMed downloads
+
+## Tests
+
+```bash
+Rscript tests/test_pipeline.R      # needs testthat
+python -m pytest tests             # needs pytest
+```
 
 ## License
 
