@@ -16,7 +16,6 @@ datasets:
 
 pubmed:
   max_papers_per_gene: 20
-  email: "your_email@example.com"
   tiers:
     - name: "Tier1_cellcycle_GNP_MB"
       terms: ["cell cycle", mitosis, mitotic, proliferation,
@@ -51,7 +50,7 @@ agent:
 
 agent_provider:
   type: "claude"
-  model: "claude-sonnet-4-7-20251015"
+  model: "claude-sonnet-5-5"
   parallel: 8
   api_key_env: "ANTHROPIC_API_KEY"
 
@@ -61,7 +60,6 @@ clustering:
   umap_min_dist: 0.15
 
 figure:
-  style: "mark_hull"
   width_in: 42
   height_in: 22
   n_examples_per_cluster: 3

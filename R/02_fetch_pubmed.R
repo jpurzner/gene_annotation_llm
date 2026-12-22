@@ -1,13 +1,17 @@
 # Step 2: Tiered PubMed abstract retrieval
 # Usage: Rscript R/02_fetch_pubmed.R --config path/to/config.yaml
+#
+# Set ENTREZ_KEY to a free NCBI API key to search about three times faster.
+# Searches are cached per gene, so an interrupted run carries on where it
+# stopped. A gene is searched again if its names or your tiers change.
 
-suppressMessages({
+suppressPackageStartupMessages({
   library(optparse)
-  library(tidyverse)
   library(rentrez)
   library(xml2)
 })
 source("R/utils.R")
+source("R/gene_names.R")
 
 opt <- parse_args(OptionParser(option_list = list(
   make_option("--config", type = "character"))))
@@ -16,126 +20,101 @@ cfg <- load_config(opt$config)
 if (!isTRUE(cfg$datasets$pubmed)) {
   cat("PubMed disabled in config. Skipping.\n"); quit(save = "no")
 }
-
-# Optional NCBI email
-if (!is.null(cfg$pubmed$email) && nzchar(cfg$pubmed$email)) {
-  Sys.setenv(ENTREZ_KEY = "")
-  options(entrez_email = cfg$pubmed$email)
-}
-
-genes <- read_gene_list(cfg)
-symbols <- genes$gene_symbol
-orthologs <- setNames(genes$ortholog, genes$gene_symbol)
+info_path <- out_path(cfg, "gene_info.csv")
+if (!file.exists(info_path)) stop("Run --step fetch first (missing ", info_path, ")")
+info <- readr::read_csv(info_path, col_types = readr::cols(.default = "c"))
 tiers <- cfg$pubmed$tiers
-MAX_PAPERS <- as.integer(cfg$pubmed$max_papers_per_gene)
+if (length(tiers) == 0) stop("Config has no pubmed.tiers")
+max_papers <- as.integer(cfg$pubmed$max_papers_per_gene)
+min_papers <- as.integer(cfg$pubmed$min_papers_before_synonyms)
 
-cat("Tiered PubMed search:", length(symbols), "genes,",
-    length(tiers), "tiers,", MAX_PAPERS, "papers/gene\n")
-cat("Estimated time: ~", round(length(symbols) * 0.4 * length(tiers) / 60, 1),
-    "minutes\n\n")
+with_retries <- function(f, tries = 4) {
+  for (i in seq_len(tries)) {
+    result <- tryCatch(f(), error = identity)
+    if (!inherits(result, "error")) return(result)
+    if (i < tries) Sys.sleep(2^i)
+  }
+  stop(conditionMessage(result))
+}
 
-all_pmids <- list(); all_needed <- character()
-
-for (gi in seq_along(symbols)) {
-  sym <- symbols[gi]; hsym <- orthologs[sym]
-  if (gi %% 50 == 0 || gi == 1)
-    cat(sprintf("[%s] %d / %d: %s\n", format(Sys.time(), "%H:%M:%S"),
-      gi, length(symbols), sym))
-
-  collected <- character(); tier_assign <- character()
-  for (ti in seq_along(tiers)) {
-    tier <- tiers[[ti]]
-    remaining <- MAX_PAPERS - length(collected)
+search_tiers <- function(names, collected = NULL) {
+  gene_part <- paste0("(", paste0('"', names, '"[Title/Abstract]', collapse = " OR "), ")")
+  for (tier in tiers) {
+    remaining <- max_papers - NROW(collected)
     if (remaining <= 0) break
-
-    gene_part <- paste0("(", sym, "[Title/Abstract]")
-    if (!is.na(hsym) && hsym != "" && hsym != sym)
-      gene_part <- paste0(gene_part, " OR ", hsym, "[Title/Abstract])")
-    else gene_part <- paste0(gene_part, ")")
-
-    terms <- tier$terms
-    if (length(terms) > 0 && nzchar(terms[[1]])) {
-      query <- paste(gene_part, "AND",
-        paste0("(", paste(terms, collapse = " OR "), ")"))
-    } else {
-      query <- gene_part
-    }
-
-    pmids <- tryCatch({
-      entrez_search(db = "pubmed", term = query,
-        retmax = remaining + 5, sort = "relevance")$ids
-    }, error = function(e) character())
-
-    new <- setdiff(pmids, collected) %>% head(remaining)
-    if (length(new) > 0) {
-      collected <- c(collected, new)
-      tier_assign <- c(tier_assign, rep(tier$name, length(new)))
-    }
-    Sys.sleep(0.35)
+    terms <- unlist(tier$terms)
+    terms <- terms[!is_blank(terms)]
+    query <- if (length(terms) == 0) gene_part else
+      paste0(gene_part, " AND (", paste(terms, collapse = " OR "), ")")
+    # rentrez pauses between requests to respect NCBI's rate limit
+    ids <- with_retries(function() entrez_search(db = "pubmed", term = query,
+      retmax = max_papers + 5, sort = "relevance")$ids)
+    new <- head(setdiff(unlist(ids), collected$pmid), remaining)
+    if (length(new) > 0)
+      collected <- rbind(collected, data.frame(pmid = new, tier = tier$name, stringsAsFactors = FALSE))
   }
-
-  all_pmids[[sym]] <- data.frame(pmid = collected, tier = tier_assign,
-    rank = seq_along(collected), stringsAsFactors = FALSE)
-  all_needed <- unique(c(all_needed, collected))
+  collected
 }
 
-cat("\nUnique PMIDs to fetch:", length(all_needed), "\n")
-saveRDS(all_pmids, out_path(cfg, "pmid_assignments.rds"))
+# ---- Search ----
+cache_path <- out_path(cfg, "pubmed_searches.rds")
+cache <- if (file.exists(cache_path)) readRDS(cache_path) else list()
+cat("Tiered PubMed search:", nrow(info), "genes,", length(tiers), "tiers, up to",
+  max_papers, "papers/gene\n")
 
-# Batch fetch abstracts
-all_abs <- list()
-batch_size <- 200
-n_batches <- ceiling(length(all_needed) / batch_size)
-cat("Fetching abstracts in", n_batches, "batches...\n")
-
-for (b in 1:n_batches) {
-  s <- (b - 1) * batch_size + 1; e <- min(b * batch_size, length(all_needed))
-  ids <- all_needed[s:e]
-  if (b %% 10 == 0 || b == 1) cat("  batch", b, "/", n_batches, "\n")
+failed <- character()
+for (i in seq_len(nrow(info))) {
+  g <- info[i, ]
+  names <- c(g$gene_symbol, g$current_symbol, g$ortholog)
+  names <- names[!is_blank(names) & !duplicated(toupper(names))]
+  synonyms <- setdiff(searchable_synonyms(g$synonyms), names)
+  key <- rlang::hash(list(names, synonyms, tiers, max_papers, min_papers))
+  if (identical(cache[[g$gene_symbol]]$key, key)) next
+  if (i %% 50 == 0 || i == 1)
+    cat(sprintf("[%s] %d / %d: %s\n", format(Sys.time(), "%H:%M:%S"), i, nrow(info), g$gene_symbol))
   tryCatch({
-    xml_doc <- xml2::read_xml(entrez_fetch(db = "pubmed", id = ids, rettype = "xml"))
-    for (art in xml2::xml_find_all(xml_doc, "//PubmedArticle")) {
-      pmid <- xml2::xml_text(xml2::xml_find_first(art, ".//PMID"))
-      title <- xml2::xml_text(xml2::xml_find_first(art, ".//ArticleTitle"))
-      abstract <- paste(
-        xml2::xml_text(xml2::xml_find_all(art, ".//AbstractText")), collapse = " ")
-      year <- tryCatch(
-        xml2::xml_text(xml2::xml_find_first(art, ".//PubDate/Year")),
-        error = function(e) NA)
-      all_abs[[pmid]] <- list(title = title, abstract = abstract, year = year)
-    }
-  }, error = function(e) cat("  ERROR batch", b, "\n"))
-  Sys.sleep(0.35)
+    papers <- search_tiers(names)
+    if (NROW(papers) < min_papers && length(synonyms) > 0)
+      papers <- search_tiers(head(synonyms, 8), papers)
+    cache[[g$gene_symbol]] <- list(key = key, papers = papers)
+  }, error = function(e) {
+    cat("  search failed for", g$gene_symbol, "-", conditionMessage(e), "\n")
+    failed <<- c(failed, g$gene_symbol)
+  })
+  if (i %% 25 == 0) saveRDS(cache, cache_path)
+}
+saveRDS(cache, cache_path)
+if (length(failed) > 0)
+  stop(length(failed), " gene(s) could not be searched: ", paste(head(failed, 20), collapse = ", "),
+    ". Re-run this step to retry only those.")
+
+assigned <- dplyr::bind_rows(lapply(setNames(nm = info$gene_symbol),
+  function(s) cache[[s]]$papers), .id = "gene_symbol")
+if (nrow(assigned) == 0) stop("PubMed returned no papers for any gene")
+assigned <- assigned %>% dplyr::group_by(gene_symbol) %>%
+  dplyr::mutate(rank = dplyr::row_number()) %>% dplyr::ungroup()
+
+# ---- Fetch records ----
+abs_path <- out_path(cfg, "pubmed_records.rds")
+records <- if (file.exists(abs_path)) readRDS(abs_path) else
+  data.frame(pmid = character(), title = character(), year = character(), abstract = character())
+needed <- setdiff(unique(assigned$pmid), records$pmid)
+cat("\nUnique papers:", length(unique(assigned$pmid)), " still to fetch:", length(needed), "\n")
+
+text_of <- function(node, xpath) paste(xml_text(xml_find_all(node, xpath)), collapse = " ")
+for (ids in split(needed, ceiling(seq_along(needed) / 200))) {
+  doc <- with_retries(function()
+    read_xml(entrez_fetch(db = "pubmed", id = ids, rettype = "xml")))
+  records <- rbind(records, dplyr::bind_rows(lapply(xml_find_all(doc, "//PubmedArticle"), function(a)
+    data.frame(pmid = text_of(a, "./MedlineCitation/PMID"),
+      title = text_of(a, "./MedlineCitation/Article/ArticleTitle"),
+      year = substr(text_of(a, "./MedlineCitation/Article/Journal/JournalIssue/PubDate/*[self::Year or self::MedlineDate]"), 1, 4),
+      abstract = text_of(a, "./MedlineCitation/Article/Abstract/AbstractText")))))
+  saveRDS(records, abs_path)
 }
 
-cat("Fetched:", length(all_abs), "abstracts\n")
-saveRDS(all_abs, out_path(cfg, "abstracts_raw.rds"))
-
-# Compile per gene
-tier_names <- sapply(tiers, "[[", "name")
-compiled <- list()
-for (sym in symbols) {
-  pdf <- all_pmids[[sym]]
-  if (is.null(pdf) || nrow(pdf) == 0) {
-    compiled[[sym]] <- data.frame(symbol = sym, n_papers = 0,
-      combined_text = NA_character_, titles = NA_character_,
-      stringsAsFactors = FALSE); next
-  }
-  texts <- character(); titles <- character()
-  for (j in 1:nrow(pdf)) {
-    p <- pdf$pmid[j]
-    if (p %in% names(all_abs)) {
-      art <- all_abs[[p]]
-      if (!is.null(art$abstract) && nchar(art$abstract) > 10) {
-        texts <- c(texts, art$abstract); titles <- c(titles, art$title)
-      }
-    }
-  }
-  compiled[[sym]] <- data.frame(symbol = sym, n_papers = length(texts),
-    combined_text = paste(texts, collapse = " ||| "),
-    titles = paste(titles, collapse = " ||| "),
-    stringsAsFactors = FALSE)
-}
-saveRDS(do.call(rbind, compiled), out_path(cfg, "compiled_text.rds"))
-
+papers <- assigned %>% dplyr::left_join(records, by = "pmid")
+saveRDS(papers, out_path(cfg, "papers.rds"))
+n_per_gene <- table(factor(papers$gene_symbol, info$gene_symbol))
+cat("Papers per gene: median", median(n_per_gene), "  genes with none:", sum(n_per_gene == 0), "\n")
 cat("\n=== Step 2 done ===\n")

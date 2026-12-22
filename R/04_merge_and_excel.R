@@ -1,192 +1,206 @@
-# Step 4: Merge agent batch results, cluster, and build the Excel output.
-# Usage: Rscript R/04_merge_and_excel.R --config path/to/config.yaml
+# Step 4: Merge LLM results, cluster, and build the Excel output.
+# Usage: Rscript R/04_merge_and_excel.R --config path/to/config.yaml [--allow-missing]
 
-suppressMessages({
+suppressPackageStartupMessages({
   library(optparse)
-  library(tidyverse)
   library(openxlsx)
   library(uwot)
-  library(irlba)
   library(cluster)
 })
 source("R/utils.R")
+source("R/features.R")
 
 opt <- parse_args(OptionParser(option_list = list(
-  make_option("--config", type = "character"))))
+  make_option("--config", type = "character"),
+  make_option("--allow-missing", action = "store_true", default = FALSE, dest = "allow_missing",
+    help = "Continue even if some genes have no LLM result"))))
 cfg <- load_config(opt$config)
-
 genes <- read_gene_list(cfg)
-batch_dir <- file.path(cfg$study$out_dir, paste0("batches_", cfg$study$name))
+meta_cols <- metadata_columns(cfg, genes)
+dir <- batch_dir(cfg)
+for (f in c(file.path(dir, "manifest.csv"), out_path(cfg, "gene_info.csv")))
+  if (!file.exists(f)) stop("Missing ", f, ". Run the earlier steps first.")
+manifest <- readr::read_csv(file.path(dir, "manifest.csv"), col_types = readr::cols(.default = "c"))
+info <- readr::read_csv(out_path(cfg, "gene_info.csv"), col_types = readr::cols(.default = "c"))
+if (!setequal(info$gene_symbol, genes$gene_symbol))
+  stop("The gene list has changed since --step fetch. Re-run from that step.")
 
-# ---- Parse all batch result TSVs ----
-batch_files <- list.files(batch_dir, pattern = "batch_[0-9]+_results\\.tsv$",
-  full.names = TRUE)
-if (length(batch_files) == 0)
-  stop("No batch results found in ", batch_dir,
-    "\nRun the agent step first (python/run_agents.py or manual).")
+# ---- Read the results belonging to the current batches ----
+result_files <- file.path(dir, unique(manifest$results_file))
+parsed <- lapply(result_files[file.exists(result_files)], parse_batch_tsv)
+merged <- dplyr::bind_rows(lapply(parsed, `[[`, "rows"))
+if (nrow(merged) == 0) stop("No usable LLM results in ", dir, ". Run python/run_agents.py first.")
+rejected <- unlist(lapply(parsed, `[[`, "rejected"))
+merged$gene <- manifest$gene_symbol[match(toupper(merged$gene), toupper(manifest$gene_symbol))]
+merged <- merged[!is.na(merged$gene) & !duplicated(merged$gene), ]
+merged[] <- lapply(merged, function(x) ifelse(is_blank(x), NA_character_, x))
 
-merged <- do.call(rbind, lapply(batch_files, parse_batch_tsv))
-merged <- merged[!duplicated(merged$gene) & !is.na(merged$gene) & merged$gene != "", ]
-cat("Merged genes:", nrow(merged), "/", nrow(genes), "\n")
-
-# ---- Citation table from PMID assignments ----
-pmid_path <- out_path(cfg, "pmid_assignments.rds")
-abs_path <- out_path(cfg, "abstracts_raw.rds")
-have_pubmed <- file.exists(pmid_path) && file.exists(abs_path)
-
-cite_df <- data.frame(gene = merged$gene, n_pmids_total = 0, n_pmids_tier1 = 0,
-  tier1_pmids = "", pubmed_urls = "", tier1_top_titles = "",
-  stringsAsFactors = FALSE)
-
-if (have_pubmed) {
-  pmid_assign <- readRDS(pmid_path)
-  abs_raw <- readRDS(abs_path)
-
-  cite_list <- lapply(merged$gene, function(sym) {
-    pdf <- pmid_assign[[sym]]
-    if (is.null(pdf) || nrow(pdf) == 0)
-      return(list(pmids_all = "", urls_all = "", tier1_pmids = "",
-        tier1_titles = "", n_pmids = 0, n_tier1 = 0))
-    t1 <- pdf$pmid[grepl("^Tier1", pdf$tier)]
-    titles <- character()
-    for (p in head(t1, 3)) {
-      art <- abs_raw[[p]]
-      if (!is.null(art) && !is.null(art$title)) {
-        year <- ifelse(is.null(art$year) || is.na(art$year), "", paste0(" (", art$year, ")"))
-        titles <- c(titles, paste0("[PMID:", p, "] ", art$title, year))
-      }
-    }
-    list(pmids_all = paste(pdf$pmid, collapse = "; "),
-      urls_all = paste0("https://pubmed.ncbi.nlm.nih.gov/", pdf$pmid, "/", collapse = "; "),
-      tier1_pmids = paste(t1, collapse = "; "),
-      tier1_titles = paste(titles, collapse = " | "),
-      n_pmids = nrow(pdf), n_tier1 = length(t1))
-  })
-
-  cite_df$n_pmids_total <- sapply(cite_list, "[[", "n_pmids")
-  cite_df$n_pmids_tier1 <- sapply(cite_list, "[[", "n_tier1")
-  cite_df$tier1_pmids <- sapply(cite_list, "[[", "tier1_pmids")
-  cite_df$pubmed_urls <- sapply(cite_list, "[[", "urls_all")
-  cite_df$tier1_top_titles <- sapply(cite_list, "[[", "tier1_titles")
+missing <- setdiff(manifest$gene_symbol, merged$gene)
+cat("LLM results:", nrow(merged), "/", nrow(manifest), "genes\n")
+if (length(missing) > 0) {
+  msg <- paste0(length(missing), " gene(s) have no valid result (", length(intersect(missing, rejected)),
+    " because their row had the wrong number of cells): ", paste(head(missing, 20), collapse = ", "),
+    if (length(missing) > 20) ", ...")
+  if (!opt$allow_missing) stop(msg, "\nRe-run python/run_agents.py, or add --allow-missing to continue.")
+  cat("WARNING:", msg, "\n")
 }
 
-# ---- Build feature matrix from agent columns for clustering ----
-agent <- merged
-agent$protein_class[!agent$protein_class %in% PROTEIN_CLASSES] <- "other"
-pc_mat <- model.matrix(~ 0 + factor(agent$protein_class, levels = PROTEIN_CLASSES))
-colnames(pc_mat) <- paste0("PC:", PROTEIN_CLASSES); rownames(pc_mat) <- agent$gene
+# Values outside the allowed list are almost always a formatting slip
+off_list <- !is.na(merged$protein_class) & !merged$protein_class %in% PROTEIN_CLASSES
+fixed <- PROTEIN_CLASSES[match(tolower(merged$protein_class), tolower(PROTEIN_CLASSES))]
+merged$protein_class[off_list] <- dplyr::coalesce(fixed[off_list], "other")
+if (any(is.na(fixed) & off_list))
+  cat("WARNING:", sum(is.na(fixed) & off_list), "protein_class value(s) not in the schema, set to 'other'\n")
 
-multi_label <- function(col, terms, prefix) {
-  m <- matrix(0, nrow = length(col), ncol = length(terms))
-  colnames(m) <- paste0(prefix, terms)
-  for (i in seq_along(col)) {
-    if (!is.na(col[i]) && col[i] != "NA") for (j in seq_along(terms))
-      if (grepl(terms[j], col[i], ignore.case = TRUE)) m[i, j] <- 1
-  }
-  m
+ann <- info %>% dplyr::left_join(merged, by = c("gene_symbol" = "gene"))
+no_result <- !ann$gene_symbol %in% merged$gene
+ann$annotation_source <- dplyr::case_when(!no_result ~ "LLM",
+  ann$gene_symbol %in% missing ~ "missing LLM result", TRUE ~ "no text available")
+from_type <- ann$annotation_source == "no text available"
+ann$protein_class[from_type] <- ifelse(ann$gene_type[from_type] %in% c("pseudogene", "non-coding RNA"),
+  ann$gene_type[from_type], "uncharacterized")
+ann$class_source <- ifelse(from_type, "gene type", ifelse(is.na(ann$protein_class), NA, "LLM"))
+pseudo <- ann$gene_type %in% "pseudogene"
+ann$protein_class[pseudo] <- "pseudogene"; ann$class_source[pseudo] <- "gene type"
+if (!is.null(ann$uniprot_keywords)) {
+  suggested <- class_from_keywords(ann$uniprot_keywords)
+  rescue <- ann$protein_class %in% "other" & !is.na(suggested)
+  ann$protein_class[rescue] <- suggested[rescue]
+  ann$class_source[rescue] <- "UniProt keywords"
+  if (any(rescue)) cat("Class taken from UniProt keywords for", sum(rescue), "gene(s) the LLM called 'other'\n")
 }
 
-LOC_TERMS  <- c("plasma membrane","synapse","nucleus","cytoplasm","mitochondria",
-                "ER","Golgi","axon","dendrite","growth cone","extracellular")
-TISS_TERMS <- c("brain","cerebellum","cortex","hippocampus","spinal cord","retina",
-                "heart","muscle","kidney","liver","lung","bone","pancreas","intestine")
-CELL_TERMS <- c("granule neuron","Purkinje","interneuron","astrocyte","oligodendrocyte",
-                "neuron","neural progenitor","microglia","endothelial","epithelial",
-                "macrophage","cardiomyocyte","fibroblast","stem cell")
-PW_TERMS   <- c("Wnt","Hedgehog","Notch","TGF","MAPK","PI3K","cAMP","Calcium",
-                "NF-kB","JAK/STAT","Hippo")
+# ---- Citations ----
+url <- function(x) vapply(x, function(p) paste0("https://pubmed.ncbi.nlm.nih.gov/",
+  split_list(p), "/", recycle0 = TRUE, collapse = "; "), "", USE.NAMES = FALSE)
+count <- function(x) vapply(x, function(p) length(split_list(p)), 1L, USE.NAMES = FALSE)
+ann$shown_pmids <- manifest$shown_pmids[match(ann$gene_symbol, manifest$gene_symbol)]
+ann$n_papers_shown <- count(ann$shown_pmids)
+ann$n_papers_cited <- count(ann$evidence_pmids)
+ann$evidence_urls <- url(ann$evidence_pmids)
+ann$evidence_titles <- NA_character_
+papers_path <- out_path(cfg, "papers.rds")
+ann$n_papers_found <- 0L
+if (file.exists(papers_path)) {
+  papers <- readRDS(papers_path)
+  ann$n_papers_found <- as.integer(table(factor(papers$gene_symbol, ann$gene_symbol)))
+  recs <- papers %>% dplyr::distinct(pmid, .keep_all = TRUE)
+  ann$evidence_titles <- vapply(ann$evidence_pmids, function(p) {
+    r <- recs[match(head(split_list(p), 5), recs$pmid), ]
+    paste0("[PMID:", r$pmid, "] ", r$title, " (", r$year, ")", recycle0 = TRUE, collapse = " | ")
+  }, "", USE.NAMES = FALSE)
+}
 
-loc_mat   <- multi_label(agent$subcellular, LOC_TERMS, "Loc:");   rownames(loc_mat) <- agent$gene
-tiss_mat  <- multi_label(agent$tissues,    TISS_TERMS, "Tiss:");  rownames(tiss_mat) <- agent$gene
-cell_mat  <- multi_label(agent$cell_types, CELL_TERMS, "Cell:");  rownames(cell_mat) <- agent$gene
-pw_mat    <- multi_label(agent$pathways,    PW_TERMS,  "PW:");    rownames(pw_mat)   <- agent$gene
+# ---- Keep what the LLM read, one file per gene ----
+# The text shown for the gene, then the answer it gave
+text_dir <- file.path(cfg$study$out_dir, paste0("llm_text_", cfg$study$name))
+unlink(text_dir, recursive = TRUE)
+dir.create(text_dir)
+bundles <- do.call(c, lapply(unique(manifest$batch_file), function(f) read_bundles(file.path(dir, f))))
+ann$llm_text_file <- NA_character_
+for (g in intersect(merged$gene, names(bundles))) {
+  name <- paste0(gsub("[^A-Za-z0-9._-]", "_", g), ".txt")
+  answer <- unlist(merged[merged$gene == g, AGENT_FIELDS[-1]])
+  con <- file(file.path(text_dir, name), open = "wb")
+  writeLines(enc2utf8(c("######## TEXT GIVEN TO THE LLM ########", "", bundles[[g]],
+    "######## THE LLM'S ANNOTATION ########", "",
+    paste0(names(answer), ": ", ifelse(is.na(answer), "NA", answer)), "",
+    paste("Source batch:", manifest$batch_file[manifest$gene_symbol == g]))), con, useBytes = TRUE)
+  close(con)
+  ann$llm_text_file[ann$gene_symbol == g] <- file.path(basename(text_dir), name)
+}
 
-mat <- cbind(pc_mat, loc_mat, tiss_mat, cell_mat, pw_mat)
-mat <- mat[, apply(mat, 2, var) > 0]
+# ---- Cluster the genes that carry enough information ----
+features <- build_features(ann, isTRUE(cfg$clustering$use_uniprot_keywords))
+ann$not_clustered_because <- exclusion_reason(ann, features, cfg$clustering$min_features)
+ann$not_clustered_because[ann$annotation_source == "missing LLM result"] <- "missing LLM result"
+use <- is.na(ann$not_clustered_because)
+cat("Clustering", sum(use), "genes; left out:", sum(!use), "\n")
+if (any(!use)) print(table(reason = ann$not_clustered_because[!use]))
 
-# ---- UMAP + k-means ----
-K <- as.integer(cfg$clustering$k)
-set.seed(42)
-n_pcs <- min(50, ncol(mat) - 1, nrow(mat) - 1)
-pca <- prcomp_irlba(mat, n = n_pcs, center = TRUE, scale. = FALSE)
-umap_res <- umap(pca$x, n_neighbors = cfg$clustering$umap_n_neighbors,
-  min_dist = cfg$clustering$umap_min_dist, metric = "cosine",
-  n_components = 2, n_epochs = 500, spread = 2.0)
-km <- kmeans(umap_res, centers = K, nstart = 50, iter.max = 300)
-sil <- round(mean(silhouette(km$cluster, dist(umap_res))[, 3]), 3)
-cat("k =", K, "  silhouette =", sil, "\n")
-
-umap_df <- data.frame(gene = rownames(mat),
-  UMAP1 = umap_res[, 1], UMAP2 = umap_res[, 2],
-  cluster = km$cluster, stringsAsFactors = FALSE)
+ann$cluster <- NA_integer_; ann$UMAP1 <- NA_real_; ann$UMAP2 <- NA_real_
+K <- 0L; sil <- NA_real_
+if (sum(use) >= 6) {
+  mat <- features[use, , drop = FALSE]
+  mat <- mat[, apply(mat, 2, var) > 0, drop = FALSE]
+  n <- nrow(mat)
+  K <- min(as.integer(cfg$clustering$k), max(2L, n %/% 5L))
+  n_neighbors <- min(as.integer(cfg$clustering$umap_n_neighbors), n - 1L)
+  if (K < cfg$clustering$k)
+    cat("Only", n, "genes to cluster: using k =", K, "instead of", cfg$clustering$k, "\n")
+  set.seed(42)
+  pca <- prcomp(mat, center = TRUE, scale. = FALSE, rank. = min(50, n - 1, ncol(mat)))
+  pcs <- pca$x[, pca$sdev[seq_len(ncol(pca$x))] > 1e-8, drop = FALSE]
+  coords <- umap(pcs, n_neighbors = n_neighbors, min_dist = cfg$clustering$umap_min_dist,
+    metric = "cosine", n_components = 2, n_epochs = 500, spread = 2.0)
+  km <- kmeans(coords, centers = K, nstart = 50, iter.max = 300)
+  sil <- round(mean(silhouette(km$cluster, dist(coords))[, 3]), 3)
+  cat("k =", K, "  silhouette =", sil, "\n")
+  ann$cluster[use] <- km$cluster; ann$UMAP1[use] <- coords[, 1]; ann$UMAP2[use] <- coords[, 2]
+} else {
+  cat("Fewer than 6 genes carry enough information to cluster: skipping clustering\n")
+}
 
 # ---- Combined output ----
-combined <- genes %>%
-  dplyr::left_join(umap_df, by = c("gene_symbol" = "gene")) %>%
-  dplyr::left_join(merged, by = c("gene_symbol" = "gene")) %>%
-  dplyr::left_join(cite_df, by = c("gene_symbol" = "gene"))
-
-write.csv(combined, out_path(cfg, "combined_annotations.csv"), row.names = FALSE)
-write.csv(umap_df, out_path(cfg, "umap_coords.csv"), row.names = FALSE)
+# Metadata joins only now, after the LLM and the clustering are done with
+combined <- ann %>% dplyr::left_join(
+  genes %>% dplyr::select(gene_symbol, dplyr::all_of(setdiff(meta_cols, names(ann)))), by = "gene_symbol")
+write.csv(combined, out_path(cfg, "combined_annotations.csv"), row.names = FALSE, na = "")
 
 # ---- Excel ----
 wb <- createWorkbook()
-hs <- createStyle(textDecoration = "bold", fgFill = "#4472C4", fontColour = "white",
+header <- createStyle(textDecoration = "bold", fgFill = "#4472C4", fontColour = "white",
   halign = "center", border = "Bottom", wrapText = TRUE)
-ws <- createStyle(wrapText = TRUE, valign = "top")
-hyper <- createStyle(fontColour = "#0563C1", textDecoration = "underline",
-  wrapText = TRUE, valign = "top")
+wrap <- createStyle(wrapText = TRUE, valign = "top")
+wide <- c("gene_name", "molecular_action", "one_line_summary", "evidence_titles", "evidence_urls",
+  "ko_phenotype", "neural_phenotype", "uniprot_function")
+add_sheet <- function(name, df, height = NULL) {
+  addWorksheet(wb, name)
+  writeData(wb, name, df, headerStyle = header)
+  freezePane(wb, name, firstRow = TRUE, firstCol = TRUE)
+  setColWidths(wb, name, cols = seq_along(df), widths = ifelse(names(df) %in% wide, 45, 16))
+  if (nrow(df) > 0) {
+    addStyle(wb, name, wrap, rows = 1 + seq_len(nrow(df)), cols = seq_along(df), gridExpand = TRUE)
+    if ("llm_text_file" %in% names(df)) {
+      # Relative links: they work as long as the folder stays beside the workbook
+      has <- which(!is.na(df$llm_text_file))
+      for (i in has) writeFormula(wb, name, startRow = i + 1, startCol = match("llm_text_file", names(df)),
+        x = paste0('HYPERLINK("', df$llm_text_file[i], '", "open text")'))
+    }
+    if (!is.null(height)) setRowHeights(wb, name, rows = 1 + seq_len(nrow(df)), heights = height)
+  }
+}
 
-# Sheet 1 — gene annotations
-addWorksheet(wb, "Gene Annotations")
-s1_cols <- c("gene_symbol", "ortholog", "protein_class", "molecular_action",
-  "one_line_summary", "cluster", "n_pmids_total", "n_pmids_tier1",
-  "tier1_top_titles", "tier1_pmids", "pubmed_urls",
-  "key_substrates", "subcellular", "tissues", "cell_types", "pathways",
-  "ko_phenotype", "ko_severity", "neural_phenotype", "cerebellar_evidence",
-  "cancer_types", "cancer_role", "neuro_disease", "differentiation_role")
-s1 <- combined %>% dplyr::select(any_of(s1_cols)) %>% dplyr::arrange(cluster, gene_symbol)
-writeData(wb, "Gene Annotations", s1)
-addStyle(wb, "Gene Annotations", hs, rows = 1, cols = 1:ncol(s1))
-addStyle(wb, "Gene Annotations", ws, rows = 2:(nrow(s1) + 1),
-  cols = which(colnames(s1) %in% c("molecular_action", "one_line_summary",
-    "tier1_top_titles", "tier1_pmids", "pubmed_urls", "key_substrates",
-    "tissues", "cell_types", "pathways", "ko_phenotype")),
-  gridExpand = TRUE, stack = TRUE)
-if ("pubmed_urls" %in% colnames(s1))
-  addStyle(wb, "Gene Annotations", hyper, rows = 2:(nrow(s1) + 1),
-    cols = which(colnames(s1) == "pubmed_urls"), gridExpand = TRUE, stack = TRUE)
-freezePane(wb, "Gene Annotations", firstRow = TRUE, firstCol = TRUE)
-setRowHeights(wb, "Gene Annotations", rows = 2:(nrow(s1) + 1), heights = 70)
+columns <- c("gene_symbol", "current_symbol", "gene_name", "ortholog", "protein_class",
+  "molecular_action", "one_line_summary", "cluster", meta_cols, "evidence_basis",
+  "llm_text_file", "n_papers_found", "n_papers_shown", "n_papers_cited", "evidence_titles", "evidence_urls",
+  "key_substrates", "subcellular", "tissues", "cell_types", "pathways", "ko_phenotype",
+  "ko_severity", "neural_phenotype", "cerebellar_evidence", "cancer_types", "cancer_role",
+  "neuro_disease", "differentiation_role", "gene_type", "symbol_status", "class_source",
+  "annotation_source")
+columns <- c(columns, setdiff(AGENT_FIELDS, c("gene", "evidence_pmids", columns)))
+add_sheet("Gene Annotations", combined %>% dplyr::select(dplyr::any_of(columns)) %>%
+  dplyr::arrange(cluster, gene_symbol), height = 70)
 
-# Sheet 2 — cluster summaries
-addWorksheet(wb, "Cluster Summaries")
-cs <- data.frame(
-  Cluster = 1:K,
-  N = sapply(1:K, function(cl) sum(combined$cluster == cl, na.rm = TRUE)),
-  Top_classes = sapply(1:K, function(cl) {
-    sub <- combined %>% dplyr::filter(cluster == cl, !is.na(protein_class))
-    if (nrow(sub) == 0) return("NA")
-    tc <- sort(table(sub$protein_class), decreasing = TRUE)
-    paste(paste0(names(tc)[1:min(3, length(tc))], " (",
-      tc[1:min(3, length(tc))], ")"), collapse = "; ")
-  }),
-  stringsAsFactors = FALSE)
-writeData(wb, "Cluster Summaries", cs)
-addStyle(wb, "Cluster Summaries", hs, rows = 1, cols = 1:ncol(cs))
+top_classes <- function(x) {
+  t <- head(sort(table(x), decreasing = TRUE), 3)
+  paste0(names(t), " (", t, ")", collapse = "; ")
+}
+add_sheet("Cluster Summaries", combined %>% dplyr::filter(!is.na(cluster)) %>%
+  dplyr::group_by(cluster) %>% dplyr::summarise(n_genes = dplyr::n(),
+    top_classes = top_classes(protein_class),
+    pct_other = round(100 * mean(protein_class == "other")), .groups = "drop"))
+add_sheet("Not Clustered", combined %>% dplyr::filter(is.na(cluster)) %>%
+  dplyr::select(gene_symbol, current_symbol, gene_name, gene_type, not_clustered_because,
+    protein_class, one_line_summary, dplyr::all_of(meta_cols), n_papers_found) %>%
+  dplyr::arrange(not_clustered_because, gene_symbol))
+add_sheet("Run Info", data.frame(
+  setting = c("study", "species", "run date", "genes in list", "genes annotated by LLM",
+    "genes missing an LLM result", "genes clustered", "genes not clustered", "k", "silhouette"),
+  value = as.character(c(cfg$study$name, cfg$study$species, format(Sys.Date()), nrow(genes), nrow(merged),
+    length(missing), sum(!is.na(combined$cluster)), sum(is.na(combined$cluster)), K, sil))))
 
-# Sheet 3 — config snapshot
-addWorksheet(wb, "Run Info")
-info <- data.frame(
-  Setting = c("study", "species", "n_genes", "k", "silhouette",
-    "n_pubmed_genes", "n_tier1_genes"),
-  Value = c(cfg$study$name, cfg$study$species, nrow(genes), K, sil,
-    sum(cite_df$n_pmids_total > 0), sum(cite_df$n_pmids_tier1 > 0)),
-  stringsAsFactors = FALSE)
-writeData(wb, "Run Info", info)
-addStyle(wb, "Run Info", hs, rows = 1, cols = 1:ncol(info))
-
-saveWorkbook(wb, out_path(cfg, "annotations.xlsx"), overwrite = TRUE)
-cat("Saved:", out_path(cfg, "annotations.xlsx"), "\n")
-cat("Saved: combined_annotations + umap_coords CSVs\n")
-cat("\n=== Step 4 done ===\n")
+xlsx <- out_path(cfg, "annotations.xlsx")
+if (!isTRUE(saveWorkbook(wb, xlsx, overwrite = TRUE, returnValue = TRUE))) stop("Could not save ", xlsx)
+cat("Saved:", text_dir, "\n")
+cat("Saved:", xlsx, "\nSaved:", out_path(cfg, "combined_annotations.csv"), "\n=== Step 4 done ===\n")

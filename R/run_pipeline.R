@@ -1,50 +1,49 @@
-# Top-level orchestrator. Runs the chosen step(s).
-# Usage: Rscript R/run_pipeline.R --config CONFIG --step STEP
-#   STEP = fetch | pubmed | batches | merge | figure | all (skips agents)
-#   STEP = agents-instructions   (prints how to run agents)
+# Top-level orchestrator. Runs the chosen step(s) from the repository root.
+# Usage: Rscript R/run_pipeline.R --config CONFIG --step STEP [--allow-missing]
+#   STEP = fetch | pubmed | batches | merge | figure | all
+#   `all` stops after `batches` if the LLM step has not been run yet.
+# Exits with a non-zero status as soon as a step fails.
 
-suppressMessages(library(optparse))
+suppressPackageStartupMessages(library(optparse))
+source("R/utils.R")
 opt <- parse_args(OptionParser(option_list = list(
   make_option("--config", type = "character"),
-  make_option("--step",   type = "character", default = "all"))))
+  make_option("--step", type = "character", default = "all"),
+  make_option("--allow-missing", action = "store_true", default = FALSE,
+    dest = "allow_missing", help = "Merge even if some genes have no LLM result"))))
 
-run <- function(s) system(paste("Rscript R/", s, " --config ", opt$config, sep = ""))
+SCRIPTS <- c(fetch = "01_fetch_external_data.R", pubmed = "02_fetch_pubmed.R",
+  batches = "03_prepare_batches.R", merge = "04_merge_and_excel.R",
+  figure = "05_umap_figure.R")
+if (!opt$step %in% c(names(SCRIPTS), "all"))
+  stop("Unknown --step '", opt$step, "'. Use one of: ",
+    paste(c(names(SCRIPTS), "all"), collapse = ", "))
+cfg <- load_config(opt$config)
 
-step <- opt$step
-if (step %in% c("fetch", "all")) run("01_fetch_external_data.R")
-if (step %in% c("pubmed", "all")) run("02_fetch_pubmed.R")
-if (step %in% c("batches", "all")) run("03_prepare_batches.R")
-
-if (step == "agents-instructions" || step == "all") {
-  cat("\n==== AGENT STEP ====\n")
-  cat("Now run the LLM agents on each batch file. Two options:\n\n")
-  cat("Option A (automated, Claude API):\n")
-  cat("  python python/run_agents.py --config", opt$config, "\n\n")
-  cat("Option B (manual):\n")
-  cat("  For each batch_NN.txt in <out_dir>/batches_<study>/:\n")
-  cat("  1. Open the file and the matching agent_prompt.md\n")
-  cat("  2. Paste them into your preferred LLM (Claude, GPT, etc)\n")
-  cat("  3. Save the TSV reply as batch_NN_results.tsv\n\n")
-  if (step == "all") cat("Re-run with --step merge once results are in.\n")
-}
-
-if (step %in% c("merge", "all")) {
-  results_dir <- file.path(yaml::read_yaml(opt$config)$study$out_dir,
-    paste0("batches_", yaml::read_yaml(opt$config)$study$name))
-  res <- length(list.files(results_dir, pattern = "_results\\.tsv$"))
-  if (res == 0) {
-    cat("\nNo batch result TSVs found in", results_dir, "yet — skipping merge.\n")
-    cat("After the agent step is complete, re-run with --step merge\n")
-  } else {
-    run("04_merge_and_excel.R")
+run <- function(step) {
+  args <- c(file.path("R", SCRIPTS[[step]]), "--config", opt$config,
+    if (step == "merge" && opt$allow_missing) "--allow-missing")
+  status <- system2(file.path(R.home("bin"), "Rscript"), shQuote(args))
+  if (status != 0) {
+    cat("\n=== Step '", step, "' FAILED (exit status ", status, ") ===\n", sep = "")
+    quit(save = "no", status = 1)
   }
 }
 
-if (step %in% c("figure", "all")) {
-  res <- file.exists(file.path(yaml::read_yaml(opt$config)$study$out_dir,
-    paste0("combined_annotations_", yaml::read_yaml(opt$config)$study$name, ".csv")))
-  if (res) run("05_umap_figure.R")
-  else cat("Run merge step first.\n")
+if (opt$step != "all") {
+  run(opt$step)
+} else {
+  for (step in c("fetch", "pubmed", "batches")) run(step)
+  if (length(list.files(batch_dir(cfg), pattern = "_results\\.tsv$")) == 0) {
+    cat("\n==== LLM STEP ====\n",
+      "Run the LLM on the batch files, then re-run with --step merge and --step figure.\n\n",
+      "Automated (Claude API):\n",
+      "  python python/run_agents.py --config ", opt$config, "\n\n",
+      "Manual: for each batch_NN.txt in ", batch_dir(cfg), ",\n",
+      "  give your LLM agent_prompt_manual.md followed by the batch file, and save the\n",
+      "  TSV reply as batch_NN_results.tsv in the same directory.\n", sep = "")
+    quit(save = "no", status = 0)
+  }
+  for (step in c("merge", "figure")) run(step)
 }
-
-cat("\n=== Pipeline run complete ===\n")
+cat("\n=== Done ===\n")
