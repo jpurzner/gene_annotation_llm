@@ -35,12 +35,25 @@ Output: `papers_<study>.rds`.
 
 One text file per `agent.batch_size` genes. Each gene gets its names, UniProt
 text (up to 1500 characters per field), phenotypes (up to 800) and up to
-`max_papers_in_prompt` abstracts with title and PMID. Abstracts longer than
-`max_chars_per_abstract` lose their middle, because findings come at the end.
+`max_papers_in_prompt` papers with title and PMID.
+
+Papers are sorted by how much they concern the gene (`R/papers.R`):
+
+| Focus | Meaning | Shown |
+|---|---|---|
+| about | gene in the title, or named 3+ times | whole |
+| mention | named once or twice | sentences naming it, plus the closing one |
+| list | only named in lists of 5+ gene symbols | same |
+| unnamed | none of its names are in the text | whole, as a last resort |
+
+Papers that are not about the gene only fill in up to `min_papers_in_prompt`.
+Text longer than `max_chars_per_abstract` loses its middle, because findings come
+at the end.
 
 - Metadata columns are never written here.
 - Genes with no text at all are not sent. The merge step labels them.
-- If a batch changes, its old result file moves to `superseded_<date>/`.
+- If a batch the LLM has already read is about to change, its text, prompt,
+  replies and results move together to `superseded_<date>/`.
 
 ### 4. LLM (`python/run_agents.py`, or by hand)
 
@@ -48,9 +61,22 @@ Replies are constrained to a JSON schema and checked before a results file is
 written. Genes missing from a reply are asked for again. A reply that is cut off
 or refused is retried in halves, so one gene cannot cost a whole batch.
 
+`batch_NN_calls.jsonl` gets one line per request: time, model, effort, the full
+prompt and gene text sent, and the raw reply, including replies that were
+rejected. Lines are only ever added, so `--force` keeps the earlier replies.
+Replies made by hand are not logged.
+
+Each valid answer is also stored in `llm_answers_<study>.jsonl` under a hash of
+the gene's text, prompt, schema, model and effort, and reused while none of those
+change. `--batch` sends everything as one Message Batch at half price; its ID is
+kept in `pending_message_batch.json` until the results are in, so an interrupted
+run collects the same batch. Requests that fail in it are asked again normally.
+
 ### 5. Merge, cluster, Excel (`R/04_merge_and_excel.R`)
 
 - Rows with the wrong number of cells are rejected.
+- `llm_text_<study>/<gene>.txt` is written for each annotated gene: the text the
+  LLM was given, then its answer. The folder is rebuilt on every merge.
 - If the LLM chose `other`, a class is taken from UniProt keywords where one
   fits. `class_source` records this.
 - Features: protein class, location, tissue, cell type, pathway, and UniProt

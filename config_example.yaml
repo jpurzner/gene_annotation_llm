@@ -65,7 +65,9 @@ pubmed:
 # -----------------------------------------------------------------------------
 agent:
   batch_size: 22                                 # genes per batch
-  max_papers_in_prompt: 10                       # abstracts shown per gene
+  max_papers_in_prompt: 6                        # papers about the gene, shown whole
+  min_papers_in_prompt: 5                        # below this, add excerpts from papers
+                                                 # that only mention the gene
   max_chars_per_abstract: 3000                   # longer ones are cut in the middle
   prompt_template: "prompts/agent_prompt_template.md"
   # Describe the study, not expected findings: name a pathway here and the LLM

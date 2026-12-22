@@ -34,7 +34,9 @@ output/<study_name>/
 ├── umap_<study>.pdf                      ← publication figure
 ├── combined_annotations_<study>.csv      ← everything, for further analysis
 ├── gene_info_<study>.csv                 ← current symbols, UniProt, phenotypes
-├── batches_<study>/                      ← LLM prompts and replies
+├── llm_text_<study>/<gene>.txt           ← what the LLM read and answered, per gene
+├── batches_<study>/                      ← LLM prompts, raw replies, earlier runs
+├── llm_answers_<study>.jsonl             ← stored answers, reused by later runs
 └── uniprot_*.tsv, MGI_*.rpt, ...         ← cached source data
 ```
 
@@ -66,8 +68,22 @@ Rscript R/run_pipeline.R --config my_config.yaml --step figure
 finish. Every step exits with an error if it fails, and re-running the PubMed or
 LLM step only does what is unfinished.
 
-**Cost.** Each gene sends up to 10 full abstracts, so 100 genes is roughly
-450,000 input tokens. Try 20-50 genes first; the runner prints the tokens used.
+### Cost
+
+```bash
+python python/run_agents.py --config my_config.yaml --estimate   # tokens and price, sends nothing
+python python/run_agents.py --config my_config.yaml --batch      # half price, usually under an hour
+```
+
+Expect very roughly 300,000 input tokens per 100 genes. The estimate uses this
+study's own figures once it has made some calls. To keep the bill down:
+
+- Papers about a gene are shown whole. Papers that only mention it are cut to the
+  relevant sentences, and used only when there are few papers about it.
+- Answers are stored per gene. Adding genes or changing the batch size only pays
+  for genes whose text is new. Changing the prompt, context, focus, model or
+  effort asks about every gene again.
+- `agent.max_papers_in_prompt` is the setting that matters most.
 
 ## Configuration reference
 
@@ -92,7 +108,8 @@ pubmed:
 ```
 For each gene, the pipeline queries PubMed with `(gene OR ortholog) AND (tier terms)`
 and collects papers tier by tier until it has `max_papers_per_gene`. The LLM is
-shown the first `agent.max_papers_in_prompt` of them, most specific tier first.
+shown up to `agent.max_papers_in_prompt` of them: papers about the gene first,
+then by tier.
 
 `gene` covers both the symbol in your list and the current official symbol.
 Older synonyms are searched only if those find almost nothing. A free NCBI key
@@ -154,6 +171,9 @@ empty, and left alone they form a cluster of their own. Four things prevent it:
 The LLM must cite the PMIDs behind each annotation, and any PMID it was not
 shown is removed. `n_papers_found`, `n_papers_shown` and `n_papers_cited` say how
 many papers matched the gene, how many the LLM read, and how many it relied on.
+
+To check an annotation, open the gene's file from the `llm_text_file` column in
+the Excel. It holds the exact text the LLM was given, then its answer.
 
 See `docs/pipeline.md` for the details of each step.
 

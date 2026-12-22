@@ -91,6 +91,25 @@ if (file.exists(papers_path)) {
   }, "", USE.NAMES = FALSE)
 }
 
+# ---- Keep what the LLM read, one file per gene ----
+# The text shown for the gene, then the answer it gave
+text_dir <- file.path(cfg$study$out_dir, paste0("llm_text_", cfg$study$name))
+unlink(text_dir, recursive = TRUE)
+dir.create(text_dir)
+bundles <- do.call(c, lapply(unique(manifest$batch_file), function(f) read_bundles(file.path(dir, f))))
+ann$llm_text_file <- NA_character_
+for (g in intersect(merged$gene, names(bundles))) {
+  name <- paste0(gsub("[^A-Za-z0-9._-]", "_", g), ".txt")
+  answer <- unlist(merged[merged$gene == g, AGENT_FIELDS[-1]])
+  con <- file(file.path(text_dir, name), open = "wb")
+  writeLines(enc2utf8(c("######## TEXT GIVEN TO THE LLM ########", "", bundles[[g]],
+    "######## THE LLM'S ANNOTATION ########", "",
+    paste0(names(answer), ": ", ifelse(is.na(answer), "NA", answer)), "",
+    paste("Source batch:", manifest$batch_file[manifest$gene_symbol == g]))), con, useBytes = TRUE)
+  close(con)
+  ann$llm_text_file[ann$gene_symbol == g] <- file.path(basename(text_dir), name)
+}
+
 # ---- Cluster the genes that carry enough information ----
 features <- build_features(ann, isTRUE(cfg$clustering$use_uniprot_keywords))
 ann$not_clustered_because <- exclusion_reason(ann, features, cfg$clustering$min_features)
@@ -142,13 +161,19 @@ add_sheet <- function(name, df, height = NULL) {
   setColWidths(wb, name, cols = seq_along(df), widths = ifelse(names(df) %in% wide, 45, 16))
   if (nrow(df) > 0) {
     addStyle(wb, name, wrap, rows = 1 + seq_len(nrow(df)), cols = seq_along(df), gridExpand = TRUE)
+    if ("llm_text_file" %in% names(df)) {
+      # Relative links: they work as long as the folder stays beside the workbook
+      has <- which(!is.na(df$llm_text_file))
+      for (i in has) writeFormula(wb, name, startRow = i + 1, startCol = match("llm_text_file", names(df)),
+        x = paste0('HYPERLINK("', df$llm_text_file[i], '", "open text")'))
+    }
     if (!is.null(height)) setRowHeights(wb, name, rows = 1 + seq_len(nrow(df)), heights = height)
   }
 }
 
 columns <- c("gene_symbol", "current_symbol", "gene_name", "ortholog", "protein_class",
   "molecular_action", "one_line_summary", "cluster", meta_cols, "evidence_basis",
-  "n_papers_found", "n_papers_shown", "n_papers_cited", "evidence_titles", "evidence_urls",
+  "llm_text_file", "n_papers_found", "n_papers_shown", "n_papers_cited", "evidence_titles", "evidence_urls",
   "key_substrates", "subcellular", "tissues", "cell_types", "pathways", "ko_phenotype",
   "ko_severity", "neural_phenotype", "cerebellar_evidence", "cancer_types", "cancer_role",
   "neuro_disease", "differentiation_role", "gene_type", "symbol_status", "class_source",
@@ -177,4 +202,5 @@ add_sheet("Run Info", data.frame(
 
 xlsx <- out_path(cfg, "annotations.xlsx")
 if (!isTRUE(saveWorkbook(wb, xlsx, overwrite = TRUE, returnValue = TRUE))) stop("Could not save ", xlsx)
+cat("Saved:", text_dir, "\n")
 cat("Saved:", xlsx, "\nSaved:", out_path(cfg, "combined_annotations.csv"), "\n=== Step 4 done ===\n")

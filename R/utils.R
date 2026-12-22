@@ -23,7 +23,7 @@ OPTIONAL_FIELDS <- c("evidence_basis", "evidence_pmids")
 CONFIG_DEFAULTS <- list(
   pubmed = list(max_papers_per_gene = 20, min_papers_before_synonyms = 3),
   agent = list(batch_size = 22, prompt_template = "prompts/agent_prompt_template.md",
-    max_papers_in_prompt = 10, max_chars_per_abstract = 3000),
+    max_papers_in_prompt = 6, min_papers_in_prompt = 5, max_chars_per_abstract = 3000),
   clustering = list(k = 10, umap_n_neighbors = 15, umap_min_dist = 0.15,
     min_features = 3, use_uniprot_keywords = TRUE))
 
@@ -104,7 +104,15 @@ metadata_columns <- function(cfg, genes) {
   intersect(cols, colnames(genes))
 }
 
-# ---- LLM results ----
+# ---- LLM text and results ----
+
+# Split a batch file into the text block of each gene, named by symbol
+read_bundles <- function(f) {
+  lines <- readLines(f, warn = FALSE, encoding = "UTF-8")
+  at <- grep("^========== GENE: .+ ==========$", lines)
+  blocks <- Map(function(from, to) lines[from:to], at, c(at[-1] - 1, length(lines)))
+  setNames(blocks, sub("^========== GENE: (.+) ==========$", "\\1", lines[at]))
+}
 
 # Read one results file. Columns are matched by header name. A row with the
 # wrong number of cells is rejected, never padded: its values can sit under the

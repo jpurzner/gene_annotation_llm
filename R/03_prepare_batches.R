@@ -7,6 +7,7 @@
 
 suppressPackageStartupMessages(library(optparse))
 source("R/utils.R")
+source("R/papers.R")
 
 opt <- parse_args(OptionParser(option_list = list(
   make_option("--config", type = "character"))))
@@ -26,6 +27,7 @@ papers <- if (isTRUE(cfg$datasets$pubmed)) readRDS(papers_path) else
   data.frame(gene_symbol = character(), pmid = character(), title = character(),
     year = character(), abstract = character(), rank = integer())
 max_papers <- as.integer(cfg$agent$max_papers_in_prompt)
+min_papers <- min(max_papers, as.integer(cfg$agent$min_papers_in_prompt))
 max_chars <- as.integer(cfg$agent$max_chars_per_abstract)
 
 # Shorten from the middle: the findings are usually at the end of an abstract
@@ -35,11 +37,21 @@ shorten <- function(x, limit) {
   paste0(substr(x, 1, head_n), " [...] ", substr(x, nchar(x) - (limit - head_n) + 1, nchar(x)))
 }
 
-papers_by_gene <- papers %>%
-  dplyr::filter(!is.na(abstract), nchar(abstract) > 10) %>%
-  dplyr::arrange(rank) %>% dplyr::group_by(gene_symbol) %>%
-  dplyr::slice_head(n = max_papers) %>% dplyr::ungroup() %>%
-  { split(., .$gene_symbol) }
+found <- papers %>% dplyr::filter(!is.na(abstract), nchar(abstract) > 10) %>%
+  dplyr::arrange(rank)
+found <- split(found, found$gene_symbol)
+papers_by_gene <- lapply(setNames(nm = names(found)), function(g) {
+  i <- info[match(g, info$gene_symbol), ]
+  synonyms <- split_list(i$synonyms, "\\|")
+  p <- select_papers(found[[g]], c(g, i$current_symbol, i$ortholog, synonyms[nchar(synonyms) >= 4]),
+    max_papers, min_papers)
+  p$text <- vapply(p$text, shorten, "", limit = max_chars, USE.NAMES = FALSE)
+  p
+})
+shown <- dplyr::bind_rows(papers_by_gene)
+if (nrow(shown) > 0)
+  cat("Papers for the LLM: ", sum(shown$focus == "about"), " whole, ", sum(shown$focus != "about"),
+    " as excerpts, of ", sum(vapply(found, nrow, 1L)), " found\n", sep = "")
 
 gene_bundle <- function(g) {
   shown <- papers_by_gene[[g$gene_symbol]]
@@ -60,8 +72,9 @@ gene_bundle <- function(g) {
       c("--- MGI Mutant Mouse Phenotypes ---", shorten(g$phenotype_terms, 800), ""),
     if (!is.null(shown)) c(paste0("--- Papers (", nrow(shown), ") ---"),
       unlist(lapply(seq_len(nrow(shown)), function(j) c(
-        paste0("[PMID ", shown$pmid[j], "] ", shown$title[j], " (", shown$year[j], ")"),
-        shorten(gsub("\\s+", " ", shown$abstract[j]), max_chars), "---")))), "")
+        paste0("[PMID ", shown$pmid[j], "] ", shown$title[j], " (", shown$year[j], ")",
+          if (shown$focus[j] != "about") " (excerpt)"),
+        shown$text[j], "---")))), "")
 }
 
 # Genes with nothing to read are not sent: the LLM could only guess. The merge
@@ -103,21 +116,27 @@ new_files[["agent_prompt_manual.md"]] <- paste0(prompt, "\n\n## Output format\n\
   "Never put a tab or line break inside a cell. Separate list items with \"; \".\n\n",
   paste(AGENT_FIELDS, collapse = "\t"))
 
-# ---- Write, setting aside results that no longer match their batch ----
+# ---- Write, archiving anything the LLM has already read ----
+# A batch that has been sent keeps its text, replies and results together: if
+# the text is about to change, all of them move to superseded_<date>/.
 same <- function(name) file.exists(file.path(dir, name)) && identical(
   paste(readLines(file.path(dir, name), encoding = "UTF-8"), collapse = "\n"),
   paste(enc2utf8(new_files[[name]]), collapse = "\n"))
-results <- list.files(dir, pattern = "^batch_[0-9]+_results\\.tsv$")
-keep <- if (same("agent_prompt.md")) Filter(function(r) {
-  txt <- sub("_results\\.tsv$", ".txt", r); txt %in% names(new_files) && same(txt)
-}, results) else character()
-stale <- setdiff(results, keep)
+old_batches <- sub("\\.txt$", "", list.files(dir, pattern = "^batch_[0-9]+\\.txt$"))
+llm_files <- function(b) Filter(function(f) file.exists(file.path(dir, f)),
+  paste0(b, c("_results.tsv", "_calls.jsonl")))
+prompt_same <- same("agent_prompt.md")
+stale <- Filter(function(b) length(llm_files(b)) > 0 &&
+  !(prompt_same && paste0(b, ".txt") %in% names(new_files) && same(paste0(b, ".txt"))), old_batches)
 if (length(stale) > 0) {
   old_dir <- file.path(dir, format(Sys.time(), "superseded_%Y%m%d_%H%M%S"))
   dir.create(old_dir)
-  file.rename(file.path(dir, stale), file.path(old_dir, stale))
-  cat("Moved", length(stale), "result file(s) from an earlier version of these batches to\n ",
-    old_dir, "\n")
+  shared <- c("agent_prompt.md", "agent_prompt_manual.md", "manifest.csv")
+  file.copy(file.path(dir, shared), old_dir)
+  moved <- unlist(lapply(stale, function(b) c(paste0(b, ".txt"), llm_files(b))))
+  if (!all(file.rename(file.path(dir, moved), file.path(old_dir, moved))))
+    stop("Could not archive earlier LLM results to ", old_dir)
+  cat("Archived", length(stale), "earlier batch(es), with their text and results, to\n ", old_dir, "\n")
 }
 unlink(list.files(dir, pattern = "^batch_[0-9]+\\.txt$", full.names = TRUE))
 for (name in names(new_files)) {

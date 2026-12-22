@@ -26,7 +26,8 @@ Fields:
 
 1. Read and interpret the text; do not keyword match. Searches match on gene
    name alone, so some papers will be about something else that shares the name,
-   or mention the gene once in a list. Ignore those.
+   or mention the gene once in a list. Ignore those. Papers marked `(excerpt)`
+   show only the sentences naming the gene and the closing sentence.
 2. Annotate from the supplied text. You may use general knowledge to interpret
    it, but not to add findings that are absent from it. The context above
    describes the study, not any one gene: never use it as evidence about a gene.

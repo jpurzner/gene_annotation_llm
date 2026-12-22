@@ -1,6 +1,7 @@
 # Run from the repository root: Rscript tests/test_pipeline.R
 library(testthat)
 source("R/utils.R"); source("R/gene_names.R"); source("R/features.R")
+source("R/papers.R")
 
 row <- function(gene, n = length(AGENT_FIELDS)) paste(c(gene, rep("x", n - 1)), collapse = "\t")
 results <- function(...) { f <- tempfile(); writeLines(c(...), f); f }
@@ -32,6 +33,13 @@ test_that("results from before evidence columns existed still load", {
   old <- setdiff(AGENT_FIELDS, OPTIONAL_FIELDS)
   r <- parse_batch_tsv(results(paste(old, collapse = "\t"), row("A", length(old))))
   expect_equal(r$rows$evidence_pmids, NA_character_)
+})
+
+test_that("batch files split into the text of each gene", {
+  b <- read_bundles(results("# Batch 1", "", "========== GENE: H2-Q5 ==========", "a", "---",
+    "========== GENE: Pax6 ==========", "b"))
+  expect_equal(names(b), c("H2-Q5", "Pax6"))
+  expect_equal(b[["Pax6"]], c("========== GENE: Pax6 ==========", "b"))
 })
 
 test_that("gene lists drop blank and repeated symbols", {
@@ -85,4 +93,28 @@ test_that("UniProt keywords suggest a class", {
   expect_equal(class_from_keywords(c("Nucleus;RNA-binding", "Ribosomal protein;RNA-binding", "Membrane", NA)),
     c("RNA-binding/processing", "ribosome/translation", NA, NA))
   expect_true(all(names(KEYWORD_CLASSES) %in% PROTEIN_CLASSES))
+})
+
+test_that("papers about the gene come first and passing mentions are cut down", {
+  p <- data.frame(pmid = as.character(1:5), stringsAsFactors = FALSE,
+    title = c("A screen", "A cohort", "Mindy2 trims ubiquitin", "Cell atlas", "Unrelated"),
+    abstract = c(
+      "We screened cells. Hits were CAST, FAM63B, GABPA, HDAC1, HSF1 and ISM2. More work is needed.",
+      "Background here. FAM63B loss slowed growth. Other data followed. We conclude it matters.",
+      "Ubiquitin is a signal. It is trimmed.",
+      "FAM63B was studied. FAM63B was high. FAM63B was needed.",
+      "Nothing about it."))
+  names <- c("Fam63b", "Mindy2", NA, "")
+  s <- select_papers(p, names, max_papers = 10, min_papers = 5)
+  expect_equal(s$pmid, c("3", "4", "2", "1", "5"))
+  expect_equal(s$focus, c("about", "about", "mention", "list", "unnamed"))
+  expect_equal(s$text[3], "[...] FAM63B loss slowed growth. [...] We conclude it matters.")
+  expect_equal(s$text[1], p$abstract[3])
+  expect_equal(select_papers(p, names, max_papers = 10, min_papers = 2)$pmid, c("3", "4"))
+  expect_equal(select_papers(p, names, max_papers = 1, min_papers = 1)$pmid, "3")
+})
+
+test_that("gene names match as whole words only", {
+  pat <- name_pattern(c("Hr", "H2-Q5"))
+  expect_equal(names_gene(c("the HR gene", "three", "H2-Q5,", "H2-Q57"), pat), c(TRUE, FALSE, TRUE, FALSE))
 })
