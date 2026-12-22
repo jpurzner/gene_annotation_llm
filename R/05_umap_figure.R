@@ -5,6 +5,7 @@ suppressPackageStartupMessages({
   library(optparse); library(ggforce); library(ggrepel); library(scales)
 })
 source("R/utils.R")
+source("R/features.R")
 if (!requireNamespace("concaveman", quietly = TRUE))
   stop("The cluster outlines need the 'concaveman' package: install.packages('concaveman')")
 
@@ -16,14 +17,37 @@ fg <- cfg$figure
 csv <- out_path(cfg, "combined_annotations.csv")
 if (!file.exists(csv)) stop("Run --step merge first (missing ", csv, ")")
 combined <- read.csv(csv, stringsAsFactors = FALSE, na.strings = c("NA", ""))
+# Label genes by their current symbol; the input symbol may be retired
 umap_df <- combined %>% dplyr::filter(!is.na(cluster)) %>%
-  dplyr::mutate(cluster_f = factor(cluster))
+  dplyr::mutate(cluster_f = factor(cluster),
+    label_symbol = ifelse(is_blank(current_symbol), gene_symbol, current_symbol))
 if (nrow(umap_df) == 0) stop("No clustered genes to plot")
 K <- max(umap_df$cluster)
 n_left_out <- nrow(combined) - nrow(umap_df)
 
 centroids <- umap_df %>% dplyr::group_by(cluster) %>%
   dplyr::summarise(x = median(UMAP1), y = median(UMAP2), n = n(), .groups = "drop")
+
+# Only the cell types in figure.label_cell_types are named. The cell types an
+# LLM reports come from whatever papers exist on a gene (often cancer or immune
+# studies), so the most common one says little about where it acts in the study.
+label_cells <- as.character(unlist(fg$label_cell_types))
+unknown <- setdiff(label_cells, names(CELL_TERMS))
+if (length(unknown) > 0)
+  stop("figure.label_cell_types: unknown cell type(s) ", paste(unknown, collapse = ", "),
+    ". Use names from: ", paste(names(CELL_TERMS), collapse = ", "))
+LABEL_CELLS <- CELL_TERMS[label_cells]
+
+# The first of LABEL_CELLS (listed most specific first, e.g. granule neuron
+# before neuron) reported for at least 10% of the cluster's genes, with its
+# share of the cluster. Nothing if none reaches 10%.
+cell_share <- function(sub) {
+  if (length(LABEL_CELLS) == 0) return(NULL)
+  hits <- colMeans(term_matrix(sub$cell_types, LABEL_CELLS, ""))
+  if (!any(hits >= 0.1)) return(NULL)
+  top <- which(hits >= 0.1)[1]
+  paste0(names(LABEL_CELLS)[top], " (", round(100 * hits[[top]]), "%)")
+}
 
 # Build hull-label descriptions from the most common terms in the cluster
 build_label <- function(sub) {
@@ -34,7 +58,7 @@ build_label <- function(sub) {
   }
   terms <- function(col) unlist(lapply(col, function(x) unique(split_list(x))))
   top <- c(share(sub$protein_class[!sub$protein_class %in% UNINFORMATIVE_CLASSES], 2),
-    share(terms(sub$cell_types), 1), share(terms(sub$pathways), 1))
+    cell_share(sub), share(terms(sub$pathways), 1))
   if (length(top) == 0) "Mixed" else paste(top, collapse = "\n")
 }
 
@@ -53,7 +77,7 @@ for (cl in 1:K) {
   sub <- umap_df %>% dplyr::filter(cluster == cl)
   ct <- centroids[centroids$cluster == cl, ]
   sub$dist <- sqrt((sub$UMAP1 - ct$x)^2 + (sub$UMAP2 - ct$y)^2)
-  sub$pred <- sapply(sub$gene_symbol, is_predicted)
+  sub$pred <- sapply(sub$label_symbol, is_predicted)
   picked <- sub %>% dplyr::filter(!pred, !is.na(one_line_summary),
     nchar(one_line_summary) > 30) %>%
     dplyr::arrange(dist) %>% dplyr::slice_head(n = fg$n_examples_per_cluster)
@@ -62,15 +86,15 @@ for (cl in 1:K) {
       dplyr::arrange(dist) %>% dplyr::slice_head(n = fg$n_examples_per_cluster - nrow(picked))
     picked <- rbind(picked, more)
   }
-  examples[[cl]] <- picked %>% dplyr::select(gene = gene_symbol, UMAP1, UMAP2, cluster)
+  examples[[cl]] <- picked %>% dplyr::select(gene = label_symbol, UMAP1, UMAP2, cluster)
 }
 examples_df <- do.call(rbind, examples)
 
 # Add user-specified highlight genes
 hl <- cfg$figure$highlight_genes
 if (length(hl) > 0) {
-  hl_df <- umap_df %>% dplyr::filter(gene_symbol %in% hl) %>%
-    dplyr::select(gene = gene_symbol, UMAP1, UMAP2, cluster)
+  hl_df <- umap_df %>% dplyr::filter(gene_symbol %in% hl | label_symbol %in% hl) %>%
+    dplyr::select(gene = label_symbol, UMAP1, UMAP2, cluster)
   examples_df <- rbind(examples_df, hl_df) %>% dplyr::distinct(gene, .keep_all = TRUE)
 }
 

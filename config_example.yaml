@@ -115,3 +115,9 @@ figure:
     legend_text: 26
     legend_title: 28
   label_width_mm: 140                             # term box width
+  # Cell types the cluster labels may name, most specific first: a label names the
+  # first one reported for >= 10% of the cluster's genes (none if no cell type
+  # reaches 10%). [] leaves cell types out.
+  # Names: see CELL_TERMS in R/features.R
+  label_cell_types: ["granule neuron", "Purkinje", "interneuron", "neural progenitor",
+                     "neuron", "astrocyte", "oligodendrocyte", "microglia"]

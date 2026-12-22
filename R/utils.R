@@ -25,7 +25,10 @@ CONFIG_DEFAULTS <- list(
   agent = list(batch_size = 22, prompt_template = "prompts/agent_prompt_template.md",
     max_papers_in_prompt = 6, min_papers_in_prompt = 5, max_chars_per_abstract = 3000),
   clustering = list(k = 10, umap_n_neighbors = 15, umap_min_dist = 0.15,
-    min_features = 3, use_uniprot_keywords = TRUE))
+    min_features = 3, use_uniprot_keywords = TRUE),
+  # Cell types the cluster labels may name (names of CELL_TERMS in R/features.R)
+  figure = list(label_cell_types = c("granule neuron", "Purkinje", "interneuron",
+    "neural progenitor", "neuron", "astrocyte", "oligodendrocyte", "microglia")))
 
 load_config <- function(path) {
   if (is.null(path)) stop("--config is required")
